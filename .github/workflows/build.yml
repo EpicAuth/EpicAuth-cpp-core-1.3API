@@ -1,4 +1,4 @@
-name: Build EpicAuth_core_x64.lib
+name: Build EpicAuth Core (x64 & x86)
 
 on:
   push:
@@ -10,6 +10,14 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            lib_name: EpicAuth_core_x64.lib
+          - platform: x86
+            lib_name: EpicAuth_core_x86.lib
 
     steps:
       - name: Checkout
@@ -18,32 +26,32 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Build Release x64
+      - name: Build Release ${{ matrix.platform }}
         shell: pwsh
         run: |
           msbuild .\epicauth_core.sln `
             /t:Build `
             /p:Configuration=Release `
-            /p:Platform=x64 `
+            /p:Platform=${{ matrix.platform }} `
             /m
 
       - name: Find library
         shell: pwsh
         run: |
-          $lib = Get-ChildItem -Path . -Recurse -Filter "EpicAuth_core_x64.lib" |
+          $lib = Get-ChildItem -Path build -Recurse -Filter "${{ matrix.lib_name }}" |
             Select-Object -First 1
 
           if (-not $lib) {
-            Write-Error "EpicAuth_core_x64.lib was not found."
+            Write-Error "${{ matrix.lib_name }} was not found."
             exit 1
           }
 
           New-Item -ItemType Directory -Force build-output | Out-Null
-          Copy-Item $lib.FullName build-output\EpicAuth_core_x64.lib
+          Copy-Item $lib.FullName "build-output\${{ matrix.lib_name }}"
 
       - name: Upload library
         uses: actions/upload-artifact@v4
         with:
-          name: EpicAuth_core_x64.lib
-          path: build-output/EpicAuth_core_x64.lib
+          name: ${{ matrix.lib_name }}
+          path: build-output/${{ matrix.lib_name }}
           if-no-files-found: error
