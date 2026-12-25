@@ -1,4 +1,4 @@
-﻿#ifndef UNICODE
+#ifndef UNICODE
 #define UNICODE
 #endif
 
@@ -72,7 +72,7 @@ std::string get_str_between_two_str(const std::string& s, const std::string& sta
 int VerifyPayload(std::string signature, std::string timestamp, std::string body);
 void checkInit();
 std::string checksum();
-void modify();
+DWORD WINAPI modify(LPVOID);
 void runChecks();
 void checkAtoms();
 void checkFiles();
@@ -93,7 +93,7 @@ void EpicAuth::api::init()
     std::thread(runChecks).detach();
     seed = generate_random_number();
     std::atexit([]() { cleanUpSeedData(seed); });
-    CreateThread(0, 0, (LPTHREAD_START_ROUTINE)modify, 0, 0, 0);
+    CreateThread(0, 0, modify, 0, 0, 0);
 
     if (ownerid.length() != 10)
     {
@@ -1805,11 +1805,80 @@ auto check_section_integrity(const char* section_name, bool fix = false) -> bool
         if (strcmp(reinterpret_cast<char*>(section_0->Name), section_name) ||
             !(section_0->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
 
-        for (auto i = 0u; i < section_0->SizeOfRawData; ++i)
-        {
-            const auto old_value = *reinterpret_cast<BYTE*>(base_1 + section_1->PointerToRawData + i);
+        const auto sec_va = section_0->VirtualAddress;
+        const auto sec_size = section_0->SizeOfRawData;
+        const auto sec_raw = section_1->PointerToRawData;
+        const auto delta = base_0 - static_cast<std::uintptr_t>(nt_1->OptionalHeader.ImageBase);
 
-            if (*reinterpret_cast<BYTE*>(base_0 + section_0->VirtualAddress + i) == old_value)
+        std::vector<std::uint8_t> reloc_mask(sec_size, 0);
+        if (delta != 0)
+        {
+            const auto& reloc_dir = nt_0->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+            if (reloc_dir.VirtualAddress != 0 && reloc_dir.Size >= sizeof(IMAGE_BASE_RELOCATION))
+            {
+                auto reloc = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(base_0 + reloc_dir.VirtualAddress);
+                const auto reloc_end = reinterpret_cast<const std::uint8_t*>(reloc) + reloc_dir.Size;
+                while (reinterpret_cast<const std::uint8_t*>(reloc) + sizeof(IMAGE_BASE_RELOCATION) <= reloc_end && reloc->SizeOfBlock >= sizeof(IMAGE_BASE_RELOCATION))
+                {
+                    const auto entries_count = (reloc->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+                    const auto entries = reinterpret_cast<const WORD*>(reloc + 1);
+                    for (DWORD r = 0; r < entries_count; ++r)
+                    {
+                        const WORD type = entries[r] >> 12;
+                        const DWORD rva = reloc->VirtualAddress + (entries[r] & 0x0FFF);
+                        if (rva < sec_va || rva >= sec_va + sec_size) continue;
+
+                        const auto offset = rva - sec_va;
+                        if (type == IMAGE_REL_BASED_HIGHLOW && offset + sizeof(std::uint32_t) <= sec_size)
+                        {
+                            const auto expected = *reinterpret_cast<const std::uint32_t*>(base_1 + sec_raw + offset) + static_cast<std::uint32_t>(delta);
+                            auto* mem_ptr = reinterpret_cast<std::uint32_t*>(base_0 + rva);
+                            if (*mem_ptr != expected)
+                            {
+                                if (fix)
+                                {
+                                    DWORD new_protect{ PAGE_EXECUTE_READWRITE }, old_protect;
+                                    VirtualProtect(mem_ptr, sizeof(std::uint32_t), new_protect, &old_protect);
+                                    *mem_ptr = expected;
+                                    VirtualProtect(mem_ptr, sizeof(std::uint32_t), old_protect, &new_protect);
+                                }
+                                patched = true;
+                            }
+                            for (size_t b = 0; b < sizeof(std::uint32_t); ++b) reloc_mask[offset + b] = 1;
+                        }
+                        else if (type == IMAGE_REL_BASED_DIR64 && offset + sizeof(std::uint64_t) <= sec_size)
+                        {
+                            const auto expected = *reinterpret_cast<const std::uint64_t*>(base_1 + sec_raw + offset) + static_cast<std::uint64_t>(delta);
+                            auto* mem_ptr = reinterpret_cast<std::uint64_t*>(base_0 + rva);
+                            if (*mem_ptr != expected)
+                            {
+                                if (fix)
+                                {
+                                    DWORD new_protect{ PAGE_EXECUTE_READWRITE }, old_protect;
+                                    VirtualProtect(mem_ptr, sizeof(std::uint64_t), new_protect, &old_protect);
+                                    *mem_ptr = expected;
+                                    VirtualProtect(mem_ptr, sizeof(std::uint64_t), old_protect, &new_protect);
+                                }
+                                patched = true;
+                            }
+                            for (size_t b = 0; b < sizeof(std::uint64_t); ++b) reloc_mask[offset + b] = 1;
+                        }
+                    }
+                    reloc = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(reinterpret_cast<const std::uint8_t*>(reloc) + reloc->SizeOfBlock);
+                }
+            }
+        }
+
+        for (auto offset = 0u; offset < sec_size; ++offset)
+        {
+            if (reloc_mask[offset])
+            {
+                continue;
+            }
+
+            const auto old_value = *reinterpret_cast<BYTE*>(base_1 + sec_raw + offset);
+
+            if (*reinterpret_cast<BYTE*>(base_0 + sec_va + offset) == old_value)
             {
                 continue;
             }
@@ -1817,9 +1886,9 @@ auto check_section_integrity(const char* section_name, bool fix = false) -> bool
             if (fix)
             {
                 DWORD new_protect{ PAGE_EXECUTE_READWRITE }, old_protect;
-                VirtualProtect((void*)(base_0 + section_0->VirtualAddress + i), sizeof(BYTE), new_protect, &old_protect);
-                *reinterpret_cast<BYTE*>(base_0 + section_0->VirtualAddress + i) = old_value;
-                VirtualProtect((void*)(base_0 + section_0->VirtualAddress + i), sizeof(BYTE), old_protect, &new_protect);
+                VirtualProtect((void*)(base_0 + sec_va + offset), sizeof(BYTE), new_protect, &old_protect);
+                *reinterpret_cast<BYTE*>(base_0 + sec_va + offset) = old_value;
+                VirtualProtect((void*)(base_0 + sec_va + offset), sizeof(BYTE), old_protect, &new_protect);
             }
 
             patched = true;
@@ -2101,34 +2170,34 @@ BOOL bDataCompare(const BYTE* pData, const BYTE* bMask, const char* szMask)
     }
     return (*szMask) == NULL;
 }
-DWORD64 FindPattern(BYTE* bMask, const char* szMask)
+std::uintptr_t FindPattern(BYTE* bMask, const char* szMask)
 {
     MODULEINFO mi{ };
     GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(NULL), &mi, sizeof(mi));
 
-    DWORD64 dwBaseAddress = DWORD64(mi.lpBaseOfDll);
+    std::uintptr_t dwBaseAddress = reinterpret_cast<std::uintptr_t>(mi.lpBaseOfDll);
     const auto dwModuleSize = mi.SizeOfImage;
 
     for (auto i = 0ul; i < dwModuleSize; i++)
     {
         if (bDataCompare(PBYTE(dwBaseAddress + i), bMask, szMask))
-            return DWORD64(dwBaseAddress + i);
+            return dwBaseAddress + i;
     }
-    return NULL;
+    return 0;
 }
 
-DWORD64 Function_Address;
-void modify()
+std::uintptr_t Function_Address;
+DWORD WINAPI modify(LPVOID)
 {
     // code submitted in pull request from https://github.com/Roblox932
     check_section_integrity(XorStr(".text").c_str(), true);
 
+    // new code by https://github.com/LiamG53
+    protection::init();
+    // ^ check for jumps, break points (maybe useless), return address.
+
     while (true)
     {
-        // new code by https://github.com/LiamG53
-        protection::init();
-        // ^ check for jumps, break points (maybe useless), return address.
-
         if (check_section_integrity(XorStr(".text").c_str(), false))
         {
             error(XorStr("check_section_integrity() failed, don't tamper with the program."));
@@ -2138,17 +2207,25 @@ void modify()
         {
             error(XorStr("LockMemAccess() failed, don't tamper with the program."));
         }
+#ifdef _WIN64
         // code submitted in pull request from https://github.com/BINM7MD
-        if (Function_Address == NULL) {
-            Function_Address = FindPattern(PBYTE("\x48\x89\x74\x24\x00\x57\x48\x81\xec\x00\x00\x00\x00\x49\x8b\xf0"), XorStr("xxxx?xxxx????xxx").c_str()) - 0x5;
+        if (Function_Address == 0) {
+            const auto found = FindPattern(PBYTE("\x48\x89\x74\x24\x00\x57\x48\x81\xec\x00\x00\x00\x00\x49\x8b\xf0"), XorStr("xxxx?xxxx????xxx").c_str());
+            if (found > 0x5) {
+                Function_Address = found - 0x5;
+            }
         }
-        BYTE Instruction = *(BYTE*)Function_Address;
+        if (Function_Address != 0) {
+            BYTE Instruction = *(BYTE*)Function_Address;
 
-        if ((DWORD64)Instruction == 0xE9) {
-            error(XorStr("Pattern checksum failed, don't tamper with the program."));
+            if (Instruction == 0xE9) {
+                error(XorStr("Pattern checksum failed, don't tamper with the program."));
+            }
         }
+#endif
         Sleep(50);
     }
+    return 0;
 }
 
 // Clean up seed data (file and registry key)
